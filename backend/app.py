@@ -96,13 +96,12 @@ async def auto_telegram_check(x_auto_job_secret: str = Header(default="")):
     if not TELEGRAM_ALERTS_ENABLED:
         return {"ok": True, "sent": False, "reason": "Telegram alerts are OFF. Send /start to the bot to resume."}
 
-    # GitHub Actions is scheduled for minute 3, 8, 13, ... UTC (about 2 minutes before each 5-minute candle).
-    # Skip late runs rather than sending after the intended entry minute.
+    # GitHub Actions is scheduled for minute 3, 8, 13, ... UTC.
+    # Accept a one-minute scheduler delay while still alerting before the next 5-minute candle.
     now = datetime.now(timezone.utc)
-    if now.minute % 5 != 3:
-        return {"ok": True, "sent": False, "reason": "Outside the two-minute-before alert window"}
-    if now.second > 45:
-        return {"ok": True, "sent": False, "reason": "Scheduler arrived too late; alert skipped"}
+    minute_in_cycle = now.minute % 5
+    if minute_in_cycle not in {3, 4}:
+        return {"ok": True, "sent": False, "reason": "Outside the pre-candle alert window"}
 
     symbols = ["EUR/USD", "GBP/USD", "USD/JPY"]
     results = []
@@ -137,7 +136,8 @@ async def auto_telegram_check(x_auto_job_secret: str = Header(default="")):
             results.append({"symbol": symbol, "sent": False, "reason": "Duplicate candle alert suppressed"})
             continue
 
-        entry_time = (now + timedelta(minutes=2)).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H:%M")
+        minutes_to_entry = 5 - minute_in_cycle
+        entry_time = (now + timedelta(minutes=minutes_to_entry)).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H:%M")
         message = f"{symbol} - {direction} {entry_time}\n5 mins signal"
         await send_telegram_message(message)
         _LAST_TELEGRAM_ALERT[symbol] = alert_key
