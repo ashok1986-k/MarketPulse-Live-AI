@@ -50,57 +50,64 @@ async def auto_telegram_check(x_auto_job_secret: str = Header(default="")):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         raise HTTPException(503, "Telegram is not configured")
 
-    # GitHub Actions runs at minute 4, 9, 14, ... UTC.
-    # Skip late runs rather than sending an alert after the intended entry minute.
+    # GitHub Actions is scheduled for minute 4, 9, 14, ... UTC.
+    # Skip late runs rather than sending after the intended entry minute.
     now = datetime.now(timezone.utc)
     if now.minute % 5 != 4:
         return {"ok": True, "sent": False, "reason": "Outside the one-minute-before alert window"}
     if now.second > 45:
         return {"ok": True, "sent": False, "reason": "Scheduler arrived too late; alert skipped"}
 
-    symbol, interval = "EUR/USD", "5min"
-    payload = await candles(symbol, interval, 100)
-    values = payload["values"]
-    if len(values) < 23:
-        raise HTTPException(422, "Not enough candle history")
+    symbols = ["EUR/USD", "GBP/USD", "USD/JPY"]
+    results = []
+    for symbol in symbols:
+        payload = await candles(symbol, "5min", 100)
+        values = payload["values"]
+        if len(values) < 23:
+            results.append({"symbol": symbol, "sent": False, "reason": "Not enough candle history"})
+            continue
 
-    # Twelve Data returns newest first. Exclude the newest potentially-forming candle.
-    closed_values = values[1:]
-    rows = list(reversed(closed_values))
-    closes = [float(item["close"]) for item in rows]
-    fast, slow, momentum = ema(closes, 9), ema(closes, 21), rsi(closes)
-    if fast is None or slow is None or momentum is None:
-        raise HTTPException(422, "Not enough closed candles to calculate indicators")
+        # Twelve Data returns newest first. Exclude the newest potentially-forming candle.
+        closed_values = values[1:]
+        rows = list(reversed(closed_values))
+        closes = [float(item["close"]) for item in rows]
+        fast, slow, momentum = ema(closes, 9), ema(closes, 21), rsi(closes)
+        if fast is None or slow is None or momentum is None:
+            results.append({"symbol": symbol, "sent": False, "reason": "Indicator history unavailable"})
+            continue
 
-    direction = "WAIT"
-    reasons = []
-    if fast > slow and momentum >= 50:
-        direction = "BUY"
-        reasons = ["EMA 9 above EMA 21", "RSI at or above 50"]
-    elif fast < slow and momentum <= 50:
-        direction = "SELL"
-        reasons = ["EMA 9 below EMA 21", "RSI at or below 50"]
+        direction = "WAIT"
+        reasons = []
+        if fast > slow and momentum >= 50:
+            direction = "BUY"
+            reasons = ["EMA 9 above EMA 21", "RSI at or above 50"]
+        elif fast < slow and momentum <= 50:
+            direction = "SELL"
+            reasons = ["EMA 9 below EMA 21", "RSI at or below 50"]
 
-    candle_time = closed_values[0].get("datetime", "unknown")
-    alert_key = f"{symbol}|{interval}|{candle_time}"
-    if _LAST_TELEGRAM_ALERT.get(symbol) == alert_key:
-        return {"ok": True, "sent": False, "reason": "Duplicate candle alert suppressed"}
+        candle_time = closed_values[0].get("datetime", "unknown")
+        alert_key = f"{symbol}|5min|{candle_time}"
+        if _LAST_TELEGRAM_ALERT.get(symbol) == alert_key:
+            results.append({"symbol": symbol, "sent": False, "reason": "Duplicate candle alert suppressed"})
+            continue
 
-    ist_time = now.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %I:%M:%S %p IST")
-    message = (
-        f"MarketPulse 5-minute alert\n"
-        f"Pair: {symbol}\n"
-        f"Signal: {direction}\n"
-        f"Time: {ist_time} (about 1 minute before next candle)\n"
-        f"Closed candle: {candle_time}\n"
-        f"EMA 9: {fast:.6f} | EMA 21: {slow:.6f}\n"
-        f"RSI 14: {momentum:.2f}\n"
-        f"Reason: {', '.join(reasons) if reasons else 'No aligned BUY/SELL conditions'}\n"
-        "Educational rule-based alert only; not a prediction. Manual decision and paper testing only."
-    )
-    await send_telegram_message(message)
-    _LAST_TELEGRAM_ALERT[symbol] = alert_key
-    return {"ok": True, "sent": True, "symbol": symbol, "signal": direction, "closed_candle": candle_time}
+        ist_time = now.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %I:%M:%S %p IST")
+        message = (
+            f"MarketPulse 5-minute alert\\n"
+            f"Pair: {symbol}\\n"
+            f"Signal: {direction}\\n"
+            f"Time: {ist_time} (about 1 minute before next candle)\\n"
+            f"Closed candle: {candle_time}\\n"
+            f"EMA 9: {fast:.6f} | EMA 21: {slow:.6f}\\n"
+            f"RSI 14: {momentum:.2f}\\n"
+            f"Reason: {', '.join(reasons) if reasons else 'No aligned BUY/SELL conditions'}\\n"
+            "Educational rule-based alert only; not a prediction. Manual decision and paper testing only."
+        )
+        await send_telegram_message(message)
+        _LAST_TELEGRAM_ALERT[symbol] = alert_key
+        results.append({"symbol": symbol, "sent": True, "signal": direction, "closed_candle": candle_time})
+
+    return {"ok": True, "results": results}
 
 app.add_middleware(
     CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
