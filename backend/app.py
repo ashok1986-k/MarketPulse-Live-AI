@@ -1,8 +1,8 @@
-import os, math, time
+import os, math, time, asyncio
 from typing import Optional
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Header
+from fastapi import FastAPI, HTTPException, Query, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -13,6 +13,50 @@ BASE = os.getenv("TWELVE_DATA_BASE_URL", "https://api.twelvedata.com").rstrip("/
 app = FastAPI(title="MarketPulse Live API", version="0.2.0")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+# Runtime toggle controlled through Telegram commands. Defaults ON to preserve the existing alert schedule.
+TELEGRAM_ALERTS_ENABLED = os.getenv("TELEGRAM_ALERTS_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+_TELEGRAM_UPDATE_OFFSET = 0
+
+async def telegram_command_listener():
+    global TELEGRAM_ALERTS_ENABLED, _TELEGRAM_UPDATE_OFFSET
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.get(url, params={"offset": _TELEGRAM_UPDATE_OFFSET, "timeout": 20, "allowed_updates": '["message"]'})
+            payload = response.json()
+            if response.status_code == 200 and payload.get("ok"):
+                for update in payload.get("result", []):
+                    _TELEGRAM_UPDATE_OFFSET = max(_TELEGRAM_UPDATE_OFFSET, int(update["update_id"]) + 1)
+                    message = update.get("message", {})
+                    chat_id = str(message.get("chat", {}).get("id", ""))
+                    if chat_id != TELEGRAM_CHAT_ID:
+                        continue
+                    command = (message.get("text") or "").strip().split()[0].split("@")[0].lower() if (message.get("text") or "").strip() else ""
+                    if command == "/stop":
+                        TELEGRAM_ALERTS_ENABLED = False
+                        await send_telegram_message("MarketPulse alerts: OFF. No more automatic signals will be sent.")
+                    elif command == "/start":
+                        TELEGRAM_ALERTS_ENABLED = True
+                        await send_telegram_message("MarketPulse alerts: ON. 5-minute Forex signals are enabled.")
+                    elif command == "/status":
+                        state = "ON" if TELEGRAM_ALERTS_ENABLED else "OFF"
+                        await send_telegram_message(f"MarketPulse alerts are {state}.")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            pass
+        await asyncio.sleep(2)
+
+@app.on_event("startup")
+async def start_telegram_command_listener():
+    app.state.telegram_listener = asyncio.create_task(telegram_command_listener())
+
+@app.on_event("shutdown")
+async def stop_telegram_command_listener():
+    task = getattr(app.state, "telegram_listener", None)
+    if task:
+        task.cancel()
 
 async def send_telegram_message(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -32,7 +76,7 @@ async def send_telegram_message(message: str):
 
 @app.get("/telegram/status")
 def telegram_status():
-    return {"configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)}
+    return {"configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID), "alerts_enabled": TELEGRAM_ALERTS_ENABLED}
 
 @app.post("/telegram/test")
 async def telegram_test():
@@ -49,6 +93,8 @@ async def auto_telegram_check(x_auto_job_secret: str = Header(default="")):
         raise HTTPException(401, "Unauthorized")
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         raise HTTPException(503, "Telegram is not configured")
+    if not TELEGRAM_ALERTS_ENABLED:
+        return {"ok": True, "sent": False, "reason": "Telegram alerts are OFF. Send /start to the bot to resume."}
 
     # GitHub Actions is scheduled for minute 3, 8, 13, ... UTC (about 2 minutes before each 5-minute candle).
     # Skip late runs rather than sending after the intended entry minute.
