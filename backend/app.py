@@ -138,7 +138,7 @@ async def auto_telegram_check(x_auto_job_secret: str = Header(default="")):
             continue
 
         entry_time = (now + timedelta(minutes=2)).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H:%M")
-        message = f"{symbol} - {direction} {entry_time}\\n5 mins signal"
+        message = f"{symbol} - {direction} {entry_time}\n5 mins signal"
         await send_telegram_message(message)
         _LAST_TELEGRAM_ALERT[symbol] = alert_key
         results.append({"symbol": symbol, "sent": True, "signal": direction, "closed_candle": candle_time})
