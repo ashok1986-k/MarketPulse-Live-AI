@@ -2,8 +2,8 @@ name: MarketPulse Telegram Forex Alert
 
 on:
   schedule:
-    # GitHub scheduled workflows use UTC. Runs at minute 4, 9, 14, ... each hour.
-    - cron: "4-59/5 * * * *"
+    # GitHub scheduled workflows use UTC. Runs at minute 3, 8, 13, ... each hour.
+    - cron: "3-59/5 * * * *"
   workflow_dispatch:
 
 permissions:
