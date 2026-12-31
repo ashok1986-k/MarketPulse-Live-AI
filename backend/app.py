@@ -9,6 +9,34 @@ load_dotenv()
 API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 BASE = os.getenv("TWELVE_DATA_BASE_URL", "https://api.twelvedata.com").rstrip("/")
 app = FastAPI(title="MarketPulse Live API", version="0.2.0")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+async def send_telegram_message(message: str):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        raise HTTPException(503, "Telegram is not configured. Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Render.")
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message})
+        result = response.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Could not contact Telegram. Check the bot token and try again.")
+    if response.status_code != 200 or not result.get("ok"):
+        # Do not expose the token or full Telegram request URL in errors/logs.
+        description = result.get("description", "Telegram rejected the message")
+        raise HTTPException(502, f"Telegram error: {description}")
+    return {"sent": True}
+
+@app.get("/telegram/status")
+def telegram_status():
+    return {"configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)}
+
+@app.post("/telegram/test")
+async def telegram_test():
+    await send_telegram_message("MarketPulse Live AI: Telegram connection test successful. Alerts are not automated yet.")
+    return {"ok": True, "message": "Test message sent to Telegram."}
+
 app.add_middleware(
     CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
     allow_credentials=False, allow_methods=["*"], allow_headers=["*"]
