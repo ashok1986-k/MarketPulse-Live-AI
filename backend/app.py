@@ -50,11 +50,11 @@ async def auto_telegram_check(x_auto_job_secret: str = Header(default="")):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         raise HTTPException(503, "Telegram is not configured")
 
-    # GitHub Actions is scheduled for minute 4, 9, 14, ... UTC.
+    # GitHub Actions is scheduled for minute 3, 8, 13, ... UTC (about 2 minutes before each 5-minute candle).
     # Skip late runs rather than sending after the intended entry minute.
     now = datetime.now(timezone.utc)
-    if now.minute % 5 != 4:
-        return {"ok": True, "sent": False, "reason": "Outside the one-minute-before alert window"}
+    if now.minute % 5 != 3:
+        return {"ok": True, "sent": False, "reason": "Outside the two-minute-before alert window"}
     if now.second > 45:
         return {"ok": True, "sent": False, "reason": "Scheduler arrived too late; alert skipped"}
 
@@ -91,7 +91,7 @@ async def auto_telegram_check(x_auto_job_secret: str = Header(default="")):
             results.append({"symbol": symbol, "sent": False, "reason": "Duplicate candle alert suppressed"})
             continue
 
-        entry_time = (now + timedelta(minutes=1)).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H:%M")
+        entry_time = (now + timedelta(minutes=2)).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H:%M")
         message = f"{symbol} - {direction} {entry_time}\\n5 mins signal"
         await send_telegram_message(message)
         _LAST_TELEGRAM_ALERT[symbol] = alert_key
