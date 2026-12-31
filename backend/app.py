@@ -1,4 +1,4 @@
-import os, math
+import os, math, time
 from typing import Optional
 import httpx
 from dotenv import load_dotenv
@@ -8,28 +8,59 @@ from fastapi.middleware.cors import CORSMiddleware
 load_dotenv()
 API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 BASE = os.getenv("TWELVE_DATA_BASE_URL", "https://api.twelvedata.com").rstrip("/")
-app = FastAPI(title="MarketPulse Live API", version="0.1.0")
+app = FastAPI(title="MarketPulse Live API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
     allow_credentials=False, allow_methods=["*"], allow_headers=["*"]
 )
 
+# In-memory cache: reduces repeat provider calls per running backend instance.
+# Fresh for 60 seconds; stale data may be served for up to 15 minutes during provider throttling.
+_PROVIDER_CACHE = {}
+CACHE_TTL_SECONDS = 60
+STALE_MAX_SECONDS = 900
+
 async def td_get(path: str, params: dict):
     if not API_KEY or API_KEY == "PASTE_YOUR_KEY_HERE":
         raise HTTPException(503, "Twelve Data key is not configured in backend/.env")
-    params = {**params, "apikey": API_KEY}
-    async with httpx.AsyncClient(timeout=20) as client:
-        resp = await client.get(f"{BASE}/{path}", params=params)
+    clean_params = dict(params)
+    cache_key = (path, tuple(sorted((str(k), str(v)) for k, v in clean_params.items())))
+    now = time.time()
+    cached = _PROVIDER_CACHE.get(cache_key)
+    if cached and now - cached["time"] <= CACHE_TTL_SECONDS:
+        return cached["data"]
+
+    request_params = {**clean_params, "apikey": API_KEY}
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(f"{BASE}/{path}", params=request_params)
+    except httpx.HTTPError:
+        if cached and now - cached["time"] <= STALE_MAX_SECONDS:
+            return cached["data"]
+        raise HTTPException(503, "Twelve Data is temporarily unreachable; no cached data is available")
+
     if resp.status_code != 200:
-        raise HTTPException(resp.status_code, "Market data provider request failed")
-    data = resp.json()
+        if cached and now - cached["time"] <= STALE_MAX_SECONDS:
+            return cached["data"]
+        if resp.status_code == 429:
+            raise HTTPException(429, "Twelve Data Basic plan rate limit reached. Wait for the provider limit to reset; no recent cached data is available.")
+        raise HTTPException(resp.status_code, f"Twelve Data provider returned HTTP {resp.status_code}")
+
+    try:
+        data = resp.json()
+    except ValueError:
+        raise HTTPException(502, "Twelve Data returned an invalid response")
     if isinstance(data, dict) and data.get("status") == "error":
-        raise HTTPException(502, data.get("message", "Market data provider error"))
+        if cached and now - cached["time"] <= STALE_MAX_SECONDS:
+            return cached["data"]
+        raise HTTPException(502, data.get("message", "Twelve Data provider error"))
+    _PROVIDER_CACHE[cache_key] = {"time": now, "data": data}
     return data
 
 @app.get("/health")
 def health():
-    return {"ok": True, "provider_configured": bool(API_KEY and API_KEY != "PASTE_YOUR_KEY_HERE")}
+    return {"ok": True, "provider_configured": bool(API_KEY and API_KEY != "PASTE_YOUR_KEY_HERE"),
+            "cache_ttl_seconds": CACHE_TTL_SECONDS, "stale_cache_seconds": STALE_MAX_SECONDS}
 
 @app.get("/quote")
 async def quote(symbol: str = Query("EUR/USD", min_length=3, max_length=20)):
